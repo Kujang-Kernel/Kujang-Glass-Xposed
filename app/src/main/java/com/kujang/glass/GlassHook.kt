@@ -1,10 +1,14 @@
 package com.kujang.glass
 
+import android.app.Activity
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -13,10 +17,19 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 
 class GlassHook : IXposedHookLoadPackage {
     companion object {
-        private const val ALPHA = 140 // ~55% opacity, visibly glass
+        private const val ALPHA = 140
+        private const val RADIUS = 26f
+        private val TARGETS = listOf(
+            "home_tab_", "navigation_bar", "mtrl_navigation_bar",
+            "toolbar", "action_bar", "action_mode", "action_menu",
+            "menu_", "header", "conversation_row", "conversations_row",
+            "status_bar", "top_bar"
+        )
+        private const val FLAG = "kujangGlassApplied"
     }
 
     private var calls = 0
+    private var styled = 0
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.whatsapp") return
@@ -79,28 +92,63 @@ class GlassHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         tick("setBackgroundTintList")
                         val csl = param.args[0] as? ColorStateList ?: return
-                        val color = csl.defaultColor
+                        val c = csl.defaultColor
                         param.args[0] = ColorStateList.valueOf(
-                            Color.argb(ALPHA, Color.red(color), Color.green(color), Color.blue(color))
+                            Color.argb(ALPHA, Color.red(c), Color.green(c), Color.blue(c))
                         )
                     }
                 }
             )
         }
 
-        guard("setBackgroundDrawable") {
+        guard("Activity.onCreate") {
             XposedHelpers.findAndHookMethod(
-                View::class.java, "setBackgroundDrawable", Drawable::class.java,
+                Activity::class.java, "onCreate", Bundle::class.java,
                 object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        tick("setBackgroundDrawable")
-                        (param.args[0] as? Drawable)?.alpha = ALPHA
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val activity = param.thisObject as? Activity ?: return
+                        activity.window.decorView.viewTreeObserver.addOnGlobalLayoutListener {
+                            try {
+                                styleTree(activity.window.decorView)
+                            } catch (t: Throwable) {
+                                XposedBridge.log("Kujang Glass: styleTree error: ${t.message}")
+                            }
+                        }
                     }
                 }
             )
         }
 
-        XposedBridge.log("Kujang Glass: hooks installed for ${lpparam.packageName} (alpha=$ALPHA)")
+        XposedBridge.log("Kujang Glass: hooks installed (alpha=$ALPHA, per-view glass enabled)")
+    }
+
+    private fun styleTree(root: View) {
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) styleTree(root.getChildAt(i))
+        }
+        val id = root.id
+        if (id == View.NO_ID) return
+        val name = try {
+            root.resources.getResourceEntryName(id)
+        } catch (e: Exception) {
+            return
+        }
+        if (!TARGETS.any { name.contains(it, ignoreCase = true) }) return
+        if (XposedHelpers.getAdditionalInstanceField(root, FLAG) != null) return
+        XposedHelpers.setAdditionalInstanceField(root, FLAG, true)
+
+        val base = when (val bg = root.background) {
+            is ColorDrawable -> bg.color
+            else -> Color.rgb(245, 245, 245)
+        }
+        val glass = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(RADIUS, RADIUS, RADIUS, RADIUS, RADIUS, RADIUS, RADIUS, RADIUS)
+            setColor(Color.argb(ALPHA, Color.red(base), Color.green(base), Color.blue(base)))
+        }
+        root.background = glass
+        styled++
+        if (styled <= 15) XposedBridge.log("Kujang Glass: styled view=$name")
     }
 
     private fun tick(name: String) {
